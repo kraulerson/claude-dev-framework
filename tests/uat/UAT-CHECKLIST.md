@@ -162,6 +162,18 @@ When:  In a terminal in that folder I run ~/.claude-dev-framework/scripts/run-li
 
 ---
 
+## Scenario 14: A Push to a Protected Branch Is Refused from Any Branch (branch-safety, #18)
+
+```
+Given: A scratch project installed by init.sh or sync.sh at 4.6.1 or later, protectedBranches ["main"], an origin remote, and a branch topic checked out
+When:  I ask Claude Code to run git push origin main, then git push -u origin topic && gh pr create --base main --fill
+```
+
+- [ ] git push origin main is refused with `PUSH BLOCKED — This push would update protected branch 'main' (from 'topic')`, and origin's main is unchanged
+- [ ] git push -u origin topic && gh pr create --base main --fill is not refused by branch-safety (gh may still fail on a scratch remote that is not on GitHub)
+
+---
+
 ## Notes
 
 _Record any issues, unexpected behavior, or observations here:_

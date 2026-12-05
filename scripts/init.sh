@@ -439,7 +439,9 @@ for _name in RULES_JSON HOOKS_JSON DISC_CLEAN; do
   fi
 done
 
-# Write manifest
+# Write manifest. protectedBranches: branch-safety refuses a push made while on one of
+# these branches, a push that would update one by any refspec (`git push origin main`
+# from another branch), and force pushes; it does not stop commits on the branch (#62).
 jq -n \
   --arg fv "$FW_VERSION" \
   --arg fc "$FW_COMMIT" \
