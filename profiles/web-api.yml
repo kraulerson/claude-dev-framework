@@ -36,4 +36,7 @@ discovery_questions:
 
 suggests:
   changelogFile: "CHANGELOG.md"
+  # protectedBranches: branch-safety refuses a push made while on one of these branches,
+  # a push that would update one by any refspec (`git push origin main` from another
+  # branch), and force pushes; it does not stop commits on the branch (#62).
   protectedBranches: ["main", "master", "production"]

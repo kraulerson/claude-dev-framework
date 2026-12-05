@@ -1350,3 +1350,572 @@ all_protected_paths_foreign() {
   done
   [ "$found" = 1 ]
 }
+
+# ---- Push destinations (branch-safety, #18) ----
+
+# The text with each backslash-newline removed (one not itself escaped), so a continued
+# line reads as the shell reads it. awk, not ${x//pattern/}: bash 3.2's replacement slows with every match (a
+# 1,000-line message took minutes).
+join_continued_lines() {
+  printf '%s' "$1" | awk '{
+    # An odd run of trailing backslashes ends in a continuation; an even run is escaped.
+    c = (match($0, /\\+$/) && RLENGTH % 2)
+    if (c) $0 = substr($0, 1, length($0) - 1)
+    printf "%s%s", $0, (c ? "" : "\n") }'
+}
+
+# Shared awk functions for git_push_destinations: the push or send-pack invocation at a
+# word of a simple command. git_push_at(j, W, n) returns the index of the first word
+# after the subcommand when word j is a git (any letter case, any path) whose first
+# word after its global options is push or send-pack (any letter case), or a word
+# git-push / git-send-pack; otherwise 0. It sets PD (push.default from -c), CPV[1..NCP]
+# (-c remote.*.push values), MIR (-c remote.*.mirror true), HID (-c alias.* or
+# help.autocorrect*: git may run push under another name), SP (send-pack), SC (the
+# subcommand, lower case) and SCI (its word index). With help.autocorrect any subcommand
+# counts as a push.
+_PD_AWK_LIB='
+# The last /-separated part. split, not sub(/.*\//): the BSD awk macOS ships retries
+# that regex from every position, so a 50 KB word without a / took seconds.
+function base(x,   p, k) { k = split(x, p, "/"); return k ? p[k] : "" }
+function git_push_at(j, W, n,   m, kv, key, val, b, ac) {
+  PD = ""; NCP = 0; MIR = 0; SP = 0; SC = ""; SCI = 0; INC = 0; ac = 0
+  b = tolower(base(W[j]))
+  if (b == "git-push" || b == "git-send-pack") { SP = (b == "git-send-pack"); SC = substr(b, 5); return j + 1 }
+  if (b != "git") return 0
+  m = j + 1
+  while (m <= n && W[m] ~ /^-/) {
+    if (W[m] == "-c" && m < n) {
+      kv = W[m + 1]; key = tolower(kv); sub(/=.*/, "", key)
+      val = index(kv, "=") ? substr(kv, index(kv, "=") + 1) : "true"
+      if (key == "push.default") PD = val
+      if (key ~ /^remote\..*\.push$/) CPV[++NCP] = val
+      if (key ~ /^remote\..*\.mirror$/ && tolower(val) !~ /^(false|no|off|0)$/) MIR = 1
+      if (key ~ /^alias\./) HID = 1
+      if (key ~ /^help\.autocorrect/) { HID = 1; ac = 1 }
+      # Config the hook does not read: an included file, or the remote and merge of a branch.
+      if (key ~ /^(include\.|includeif\.|branch\.)/) INC = 1
+      m += 2; continue
+    }
+    if (W[m] ~ /^(-C|--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--attr-source|--shallow-file)$/) m++
+    m++
+  }
+  if (m > n) return 0
+  SC = tolower(W[m]); SCI = m
+  if (SC == "push" || SC == "send-pack" || ac) { SP = (SC == "send-pack"); return m + 1 }
+  return 0
+}
+# True when w (an option word without =value) is a prefix, at least min characters
+# long, of one of the space-separated options in list: git takes `--al` for --all.
+function is_prefix(w, list, min,   o, k, x) {
+  if (length(w) < min) return 0
+  k = split(list, o, " ")
+  for (x = 1; x <= k; x++) if (index(o[x], w) == 1) return 1
+  return 0
+}
+# True when every word from k to j - 1 only prefixes the command at j: a wrapper that
+# runs it (command, env, sudo, nohup, time, exec, nice, xargs, stdbuf), an option or an
+# assignment. `echo git push origin main` has git as an argument, not as the command.
+function cmdpos(j, W, k,   x) {
+  for (x = k; x < j; x++)
+    if (W[x] !~ /^(command|builtin|env|sudo|nohup|time|exec|nice|xargs|stdbuf|caffeinate|doas)$/ && W[x] !~ /^-/ && W[x] !~ /^[A-Za-z_][A-Za-z0-9_]*=/) return 0
+  return 1
+}
+# RNR: the refspecs after push (from word i); RHD: one of them is HEAD or @.
+function refinfo(i, W, n,   w, pos, endopt, c, o) {
+  RNR = 0; RHD = 0
+  for (; i <= n; i++) {
+    w = W[i]
+    if (!endopt && w == "--") { endopt = 1; continue }
+    if (!endopt && w ~ /^--/) { if (w !~ /=/ && is_prefix(w, "--repo --receive-pack --exec --push-option --recurse-submodules", 3)) i++; continue }
+    if (!endopt && w ~ /^-./) { c = substr(w, 2); o = index(c, "o"); if (o && o == length(c)) i++; continue }
+    if (++pos == 1) continue
+    RNR++; sub(/^\+/, "", w)
+    if (w == "HEAD" || w == "@") RHD = 1
+  }
+}
+# A git subcommand that is not a push: a builtin other than push and send-pack.
+function known_sc(sc) { return sc == "" || (sc != "push" && sc != "send-pack" && index(" " ENVIRON["PD_BUILTINS"] " ", " " sc " ") > 0) }
+function text_push(x) { return tolower(x) ~ /(^|[^a-z0-9_])git[^a-z0-9_](.*[^a-z0-9_])?(push|send-pack)([^a-z0-9_]|$)/ }
+'
+
+# Print what a Bash command's `git push` would update on the remote, one line each, for
+# branch-safety (#18):
+#   NAME     a destination branch (_push_dst: one leading refs/heads/ or heads/ dropped;
+#            one with a * is a pattern refspec, printed whole);
+#   ?NAME    a word that may be a destination: the command cannot be followed (?* when
+#            any name could be spelled);
+#   #push    the command pushes, or may: a push invocation, or something that can hide one;
+#   #force   a force push (-f in a short-flag cluster, --force* or a prefix of it, a
+#            +refspec, a remote with mirror=true);
+#   #moved   the branch or directory changes earlier in the command (git checkout,
+#            git switch, cd, pushd, popd) and the destination depends on the current
+#            branch: no refspec, HEAD or @, or push.default upstream/tracking;
+#   #cfgmoved git configuration changes earlier in the command (git config, git remote
+#            add/set-url/rename/set-branches/set-head, git branch -u/--set-upstream-to/
+#            --unset-upstream, git symbolic-ref, a GIT_CONFIG* assignment or export): the
+#            hook reads the configuration as it is before the command runs;
+#   !REASON  printed with a non-zero return when a git read fails (not a repository).
+# A push is a simple command with a git word (any letter case, any path, `command git`,
+# #25) whose subcommand after git's global options (-C, -c, --git-dir, --shallow-file,
+# ...) is push or send-pack, or a git-push / git-send-pack word. Options are skipped:
+# -o, --push-option, --repo, --receive-pack, --exec and --recurse-submodules, or a
+# prefix of them, take the next word. The first other word is the remote; the rest are
+# refspecs. --all, --branches, --mirror or a prefix of them three characters or longer
+# print every local branch, as does send-pack with no refspec; --tags alone prints
+# nothing; otherwise no refspec prints the current branch. push.default (from -c, else
+# the repository's config) is applied to every push: matching adds every local branch,
+# upstream and tracking the current branch's upstream (@{u}, else branch.<b>.merge).
+# The push refspecs of every remote (remote.*.push, from the config and from -c) are
+# printed for every push: git maps even `git push origin topic` through them. A remote
+# with mirror=true (config or -c) is every local branch and a force push. --dry-run
+# counts as a push. A here-document is data when every command on the line that opened
+# it reads data or is git, as in git_commit_text.
+# The text rule, per segment (a simple command between ; & && || | and newlines, with
+# quotes and $(...) and here-document bodies kept whole): each word of a segment that
+# holds a push and has a substitution or a backslash outside quotes, or of a segment
+# that may hide one (a $ in the command word, -c alias.* or help.autocorrect, a command
+# given a `git … push` string, as `sh -c "…"`), and of the whole pipeline into a shell
+# or interpreter reading stdin, is printed as ?NAME. A push segment with $'...', ${...}
+# or a brace expansion prints ?*: any name can be spelled. GIT_CONFIG_* assignments and
+# --config-env print ?* on a git segment that pushes, names an alias or autocorrect,
+# hides a value in $, or gives a config file to a subcommand that is not a builtin
+# (GIT_BASELINE_BUILTINS): they can set push refspecs, push.default or an alias.
+# A commit message or pull-request body that only mentions `git push origin main` is
+# data in another segment and is not a push.
+git_push_destinations() {
+  local cmd="" out="" raw="" line="" pd="" first=1 v="" k=""
+  cmd=$(join_continued_lines "$1")
+  if [ "${#cmd}" -gt 65536 ]; then
+    printf '%s\n' '#push' '?*'
+    return 0
+  fi
+  out=$(shell_segments "$cmd" | PD_BUILTINS="$GIT_BASELINE_BUILTINS" awk -F'\037' "$_PD_AWK_LIB"'
+    function cfg_text(x) { return tolower(x) ~ /(^|[^a-z0-9_])git[^a-z0-9_](.*[^a-z0-9_])?(config|remote|symbolic-ref|branch[^;&|]*[ \t]-[a-z]*u)([^a-z0-9_]|$)/ }
+    # The words after the subcommand (from word i): print each refspec, or what stands for them.
+    function push_args(i, W, n,   w, lw, pos, nr, all, tags, endopt, c, o, f, hd, q, sp, pd) {
+      pushes = 1; sp = SP; pd = PD
+      print "P\037" (sp ? "send-pack" : pd)
+      for (q = 1; q <= NCP; q++) print "r\037" CPV[q]
+      if (MIR) print "#mirror"
+      for (; i <= n; i++) {
+        w = W[i]
+        if (!endopt && w == "--") { endopt = 1; continue }
+        if (!endopt && w ~ /^--/) {
+          lw = w; sub(/=.*/, "", lw)
+          if (w !~ /=/ && is_prefix(w, "--repo --receive-pack --exec --push-option --recurse-submodules", 3)) { i++; continue }
+          if (w !~ /=/ && is_prefix(w, "--all --branches --mirror", 3)) all = 1
+          if (is_prefix(lw, "--force --force-with-lease --force-if-includes", 5)) print "#force"
+          if (w == "--tags") tags = 1
+          if (w == "--stdin") print "?*"
+          continue
+        }
+        if (!endopt && w ~ /^-./) {
+          c = substr(w, 2); o = index(c, "o"); f = index(c, "f")
+          if (f && (!o || f < o)) print "#force"
+          if (o && o == length(c)) i++
+          continue
+        }
+        if (++pos == 1) continue
+        if (w ~ /^\+/) print "#force"
+        print "r\037" w; nr++
+        sub(/^\+/, "", w)
+        if (w == "HEAD" || w == "@") hd = 1
+      }
+      if (cfgmoved) print "#cfgmoved"
+      if (moved && (!nr || hd || tolower(pd) ~ /^(upstream|tracking)$/)) print "#moved"
+      else if (moved) print "#movedpd"
+      if (!nr && (all || sp)) print "all"
+      else if (!nr && !tags) print "cur"
+    }
+    /^\001/ { next }
+    /^\002/ {
+      d = ($1 !~ /u$/)
+      for (x = nseg - substr($1, 2) + 1; x <= nseg; x++) if (!data[x]) d = 0
+      if (d) next
+      body = 1; $0 = substr($0, index($0, "\037") + 1)
+    }
+    {
+      n = NF; for (x = 1; x <= n; x++) W[x] = $x
+      k = 1
+      while (k < n && W[k] ~ /^(if|then|else|elif|fi|do|done|while|until|!|\{|\})$/) k++
+      while (k < n && W[k] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) k++
+      cb = base(W[k])
+      dr = (cb ~ /^(echo|printf|cat|tee|grep|egrep|fgrep|rg|head|tail|wc|uniq|cut|tr|jq|diff|cmp|test|\[|true|:|ls|cd|gh)$/)
+      if (!body) data[++nseg] = dr || tolower(cb) == "git"
+      body = 0; segmoved = 0; segcfg = 0
+      # GIT_CONFIG* exported, or assigned in a segment of assignments only, reaches later
+      # commands; as a prefix (GIT_CONFIG_GLOBAL=x git status) it reaches only its own.
+      if (W[1] == "export" || W[n] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)
+        for (j = 1; j <= n; j++) if (W[j] ~ /^GIT_CONFIG[A-Za-z0-9_]*=/) segcfg = 1
+      # A shell, eval or other runner given a string that changes git configuration.
+      if (!dr && tolower(cb) != "git")
+        for (j = k + 1; j <= n; j++) if (cfg_text(W[j])) segcfg = 1
+      for (j = k; j <= n; j++) {
+        i = git_push_at(j, W, n)
+        # A push only where git is the command (after wrappers such as command or env);
+        # git as an argument (echo git push ...) is left to the text rule.
+        if (i && cmdpos(j, W, k)) { push_args(i, W, n); break }
+        if (i) continue
+        # The branch changes for the rest of the command (a directory change is judged
+        # by the text reader, which sees subshells).
+        if (SC == "checkout" || SC == "switch") segmoved = 1
+        # Git configuration a later push reads: git config (not a read), git remote add/
+        # set-url/rename/set-branches/set-head, git branch -u (also -uX)/--set-upstream-to/
+        # --unset-upstream, git symbolic-ref, and a -c value that runs one.
+        if (SC == "config") {
+          rd = 0
+          for (x = SCI + 1; x <= n; x++) if (W[x] ~ /^(--get|--get-all|--get-regexp|--get-urlmatch|--get-color|--get-colorbool|--list|-l|get|list)$/) rd = 1
+          if (!rd) segcfg = 1
+        }
+        if (SC == "symbolic-ref") segcfg = 1
+        if (SC == "remote") {
+          for (x = SCI + 1; x <= n && W[x] ~ /^-/; x++) ;
+          if (x <= n && tolower(W[x]) ~ /^(add|set-url|rename|set-branches|set-head)$/) segcfg = 1
+        }
+        if (SC == "branch") for (x = SCI + 1; x <= n; x++) if (W[x] ~ /^(-[A-Za-z]*u|--set-upstream-to(=.*)?|--unset-upstream)/) segcfg = 1
+        if (tolower(base(W[j])) == "git") for (x = j + 1; x < SCI; x++) if (W[x - 1] == "-c" && cfg_text(W[x])) segcfg = 1
+      }
+      if (segmoved) moved = 1
+      if (segcfg) cfgmoved = 1
+    }
+    END { if (pushes) print "#push" }') || { printf '!%s\n' "the command could not be split"; return 1; }
+  raw=$(PD_CMD="$cmd" PD_BUILTINS="$GIT_BASELINE_BUILTINS" awk "$_PD_AWK_LIB"'
+    function pop() { st = substr(st, 1, length(st) - 1) }
+    # A character inside quotes: part of the word when the quote is at the top level.
+    # Text grows through short buffers (tb, wb): appending one character at a time to a
+    # long string copies it each time, which made a 12 KB message take seconds.
+    function aT(x) { tb = tb x; if (length(tb) >= 256) { T = T tb; tb = "" } }
+    function aW(x) { wb = wb x; if (length(wb) >= 256) { Wd = Wd wb; wb = "" } }
+    # IP: the unquoted text of substitutions, which the shell runs as commands.
+    function aI(x) { ib = ib x; if (length(ib) >= 256) { IP = IP ib; ib = "" } }
+    function addq(ch) { aT(ch); if (st == "S" || st == "D" || st == "A") { aW(ch); inw = 1 } }
+    function addw(ch) { aT(ch); aW(ch); UB = UB ch; inw = 1 }
+    # A substitution opened at the top level marks its word with $.
+    function mark() { if (st == "P" || st == "B" || st == "DP" || st == "DB") { aW("$"); inw = 1 } }
+    function endword() {
+      Wd = Wd wb; wb = ""
+      if (inw) {
+        H = H (nh++ ? "\037" : "") Wd
+        if (UB ~ /\{[^}]*(,|\.\.)[^}]*\}/) FL = FL "B"
+      }
+      # A redirection target is a file, not a destination: its flags do not count.
+      if (rt && inw) { FL = rtfl; rt = 0 }
+      Wd = ""; UB = ""; inw = 0; aT(" ")
+    }
+    # A segment ends. A cd, pushd or popd changes the directory for what follows in the
+    # same subshell (CDF[depth]); SCD is whether one came before this segment.
+    function endseg(pipe,   hw, k2) {
+      endword(); T = T tb; tb = ""; IP = IP ib; ib = ""
+      if (nh || T ~ /[^ ]/) {
+        ns++; HW[ns] = H; TT[ns] = T; FLG[ns] = FL; PJ[ns + 1] = pipe; IPS[ns] = IP; SCD[ns] = CDF[sd]
+        split(H, hw, "\037"); k2 = 1
+        while (hw[k2] ~ /^(if|then|else|elif|fi|do|done|while|until|!|\{|\}|builtin|command)$/) k2++
+        if (hw[k2] ~ /^(cd|pushd|popd)$/) CDF[sd] = 1
+      }
+      H = ""; nh = 0; T = ""; FL = ""; IP = ""
+    }
+    # ${NAME}, ${1} and ${#NAME} are plain names; any other ${...} (an operator) can
+    # spell any branch.
+    function param_op(   j) {
+      j = i + 2
+      if (C[j] == "#") j++
+      while (C[j] ~ /[A-Za-z0-9_]/) j++
+      return !(j > i + 2 && C[j] == "}")
+    }
+    # Here-document bodies start after the line that opened them: skip them (data).
+    function skipbodies(   h, rest, e, ln, dl) {
+      for (h = 1; h <= NHD; h++) {
+        while (i < n) {
+          # Look for the line end in a window first: copying the rest of a long command
+          # for every body line is quadratic.
+          rest = substr(s, i + 1, 4096); e = index(rest, "\n")
+          if (!e) { rest = substr(s, i + 1); e = index(rest, "\n") }
+          ln = e ? substr(rest, 1, e - 1) : rest
+          i += e ? e : length(rest)
+          dl = ln; if (HDT[h]) sub(/^\t+/, "", dl)
+          if (dl == HD[h]) break
+        }
+      }
+      NHD = 0
+    }
+    function heredoc(   dash, dlm, ch) {
+      i += 2
+      if (C[i] == "-") { dash = 1; i++ }
+      while (C[i] ~ /[ \t]/) i++
+      dlm = ""
+      while (i <= n) {
+        ch = C[i]
+        if (ch ~ /[ \t\n;&|()<>]/) break
+        if (ch != "\047" && ch != "\"" && ch != "\\") dlm = dlm ch
+        i++
+      }
+      i--
+      HD[++NHD] = dlm; HDT[NHD] = dash
+    }
+    function tokens(t,   k, x, tk, lt) {
+      k = split(t, tk, /[^A-Za-z0-9_.\/@*-]+/)
+      for (x = 1; x <= k; x++) {
+        if (tk[x] == "") continue
+        lt = tolower(tk[x])
+        if (tk[x] !~ /\*/) { if (lt ~ /^refs\/heads\//) tk[x] = substr(tk[x], 12); else if (lt ~ /^heads\//) tk[x] = substr(tk[x], 7) }
+        print "?" tk[x]
+      }
+    }
+    BEGIN {
+      # One array element per character: substr(s, i, 1) measures all of s on each call
+      # in the BSD awk macOS ships, which made a long command quadratic.
+      s = ENVIRON["PD_CMD"]; n = split(s, C, ""); st = ""; sd = 0
+      # Shell functions defined in the command (name() or function name): a call to one
+      # may push.
+      rest = s
+      while (match(rest, /(^|[^A-Za-z0-9_.:-])[A-Za-z_][A-Za-z0-9_.:-]*[ \t]*\([ \t]*\)/)) {
+        f = substr(rest, RSTART, RLENGTH); sub(/^[^A-Za-z_]/, "", f); sub(/[ \t]*\([ \t]*\)$/, "", f)
+        FN[f] = 1; rest = substr(rest, RSTART + RLENGTH)
+      }
+      rest = s
+      while (match(rest, /(^|[^A-Za-z0-9_])function[ \t]+[A-Za-z_][A-Za-z0-9_.:-]*/)) {
+        f = substr(rest, RSTART, RLENGTH); sub(/.*function[ \t]+/, "", f)
+        FN[f] = 1; rest = substr(rest, RSTART + RLENGTH)
+      }
+      for (i = 1; i <= n; i++) {
+        c = C[i]; top = substr(st, length(st), 1)
+        if (top == "S") { if (c == "\047") pop(); else addq(c); continue }
+        if (top == "A") { if (c == "\\") { i++; addq(C[i]); continue } if (c == "\047") pop(); else addq(c); continue }
+        if (c == "\\") {
+          i++; c = C[i]
+          if (st == "") { FL = FL "X"; addw(c) } else addq(c)
+          continue
+        }
+        if (top == "D") {
+          if (c == "\"") { pop(); continue }
+          if (c == "$" && C[i + 1] == "(") { i++; st = st "P"; FL = FL "P"; mark(); continue }
+          if (c == "`") { st = st "B"; FL = FL "P"; mark(); continue }
+          if (c == "$" && C[i + 1] == "{" && param_op()) FL = FL "V"
+          addq(c); continue
+        }
+        if (top == "B" && c == "`") { pop(); continue }
+        if (c == "\047") { st = st "S"; inw = (st == "S") ? 1 : inw; continue }
+        if (c == "\"") { st = st "D"; inw = (st == "D") ? 1 : inw; continue }
+        if (c == "`") { st = st "B"; FL = FL "P"; mark(); continue }
+        if (c == "$" && C[i + 1] == "(") { i++; st = st "P"; FL = FL "P"; mark(); continue }
+        if (c == "$" && C[i + 1] == "\047") { i++; st = st "A"; FL = FL "A"; inw = (st == "A") ? 1 : inw; continue }
+        if (c == "$" && C[i + 1] == "{" && param_op()) FL = FL "V"
+        if ((c == "<" || c == ">") && C[i + 1] == "(") { i++; st = st "P"; FL = FL "P"; mark(); continue }
+        if (c == "<" && C[i + 1] == "<" && C[i + 2] != "" && C[i + 2] != "<") { heredoc(); continue }
+        if (c == "\n") {
+          if (NHD) skipbodies()
+          if (st == "") endseg(0); else { aT(" "); aI(" ") }
+          continue
+        }
+        if (st != "") {
+          if (top != "B" && c == "(") { st = st "p"; aT(c); aI(c); continue }
+          if (top != "B" && c == ")") { pop(); aI(" "); continue }
+          aT(c); aI(c); continue
+        }
+        if (c == " " || c == "\t") { endword(); continue }
+        if (c == ";") { endseg(0); continue }
+        if (c == "(") { endseg(0); sd++; CDF[sd] = CDF[sd - 1]; continue }
+        if (c == ")") { endseg(0); if (sd > 0) sd--; continue }
+        # A redirection: the next word is its target (2>&1 and >&2 name no file).
+        if ((c == ">" || c == "<") && !rt) {
+          endword()
+          while (C[i + 1] ~ /[>&|]/) i++
+          if (C[i + 1] !~ /[0-9-]/ || C[i] != "&") { rt = 1; rtfl = FL }
+          continue
+        }
+        if (c == "&") {
+          if (C[i + 1] == ">") continue
+          if (C[i + 1] == "&") i++
+          endseg(0); continue
+        }
+        if (c == "|") {
+          if (C[i + 1] == "|") { i++; endseg(0); continue }
+          if (C[i + 1] == "&") i++
+          endseg(1); continue
+        }
+        if (c == "#" && !inw) { while (i < n && C[i + 1] != "\n") i++; continue }
+        addw(c)
+      }
+      endseg(0)
+      for (g = 1; g <= ns; g++) {
+        # Anything here that git or a shell may run as a push we cannot read makes the
+        # protected-branch rule apply (UNS).
+        nw = split(HW[g], Hw, "\037")
+        envw = ""
+        for (x = 1; x <= nw; x++) if (Hw[x] ~ /^GIT_CONFIG(_[A-Z0-9_]*)?=/ || Hw[x] ~ /^--config-env/) envw = envw " " Hw[x]
+        if (Hw[1] == "export") expenv = expenv envw
+        k = 1
+        while (k < nw && Hw[k] ~ /^(if|then|else|elif|fi|do|done|while|until|!|\{|\}|time|command|exec|nohup|sudo|env)$/) k++
+        while (k < nw && Hw[k] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) k++
+        cb = tolower(base(Hw[k]))
+        holder = 0; HID = 0; hide = 0; stdin = 0; hasgit = 0; gsc = ""; argpush = 0; redir = 0
+        for (j = k; j <= nw; j++) {
+          pi = git_push_at(j, Hw, nw)
+          if (pi) {
+            holder = 1
+            if (!cmdpos(j, Hw, k)) argpush = 1
+            # Config redirected for this push: an included file, a branch key, or a
+            # HOME, XDG_CONFIG_HOME or GIT_DIR that points git at other config.
+            if (INC) redir = 1
+            for (x = 1; x < j; x++) if (Hw[x] ~ /^(HOME|XDG_CONFIG_HOME|GIT_DIR)=/) redir = 1
+            # A directory change earlier in this subshell: the push may be in another
+            # repository, on another branch.
+            if (SCD[g] && cmdpos(j, Hw, k)) {
+              refinfo(pi, Hw, nw)
+              if (!RNR || RHD || tolower(PD) ~ /^(upstream|tracking)$/) print "#moved"
+              else print "#movedpd"
+            }
+          }
+          if (tolower(base(Hw[j])) == "git") {
+            hasgit = 1; if (gsc == "") gsc = SC
+            if (!pi && !known_sc(SC)) UNS = 1
+            if (SC == "config") for (x = SCI + 1; x <= nw; x++) if (tolower(Hw[x]) ~ /^alias\./) aldef = 1
+          }
+        }
+        # After git config alias.*, a git subcommand that is not a builtin may be a push.
+        if (aldefp && hasgit && !known_sc(gsc) && !holder) hide = 1
+        if (aldef) aldefp = 1
+        if (Hw[k] in FN) { hide = 1; UNS = 1 }
+        if (cb ~ /^(eval|source|\.|xargs|parallel)$/) UNS = 1
+        # The unquoted text of a substitution is a command: $(git push origin main).
+        if (text_push(IPS[g])) hide = 1
+        # Config from the environment (here or exported earlier) or --config-env can set
+        # push refspecs, push.default or an alias for push: it counts on a push, when it
+        # names an alias or autocorrect or hides a value in $, and when a config file
+        # given this way can define the alias a non-builtin subcommand runs.
+        allenv = envw expenv
+        if (allenv != "" && hasgit && (holder || tolower(allenv) ~ /alias|autocorrect|\$/ || \
+            (allenv ~ /GIT_CONFIG(_GLOBAL|_SYSTEM)?=/ && index(" " ENVIRON["PD_BUILTINS"] " ", " " gsc " ") == 0))) envcfg = 1
+        if (HID || Hw[k] ~ /\$/) { hide = 1; UNS = 1 }
+        # Any other command given a string, with its substitutions: eval "$(...)",
+        # bash -c "...", ssh host "git push ...".
+        if (cb !~ /^(echo|printf|cat|tee|grep|egrep|fgrep|rg|head|tail|wc|uniq|cut|tr|jq|diff|cmp|test|\[|true|:|ls|cd|gh|git)$/ && text_push(TT[g])) { hide = 1; UNS = 1 }
+        for (j = k; j <= nw; j++) {
+          if (tolower(base(Hw[j])) !~ /^(bash|sh|zsh|dash|ksh|fish|python[0-9.]*|perl|ruby|node|osascript)$/) continue
+          arg = ""
+          for (m = j + 1; m <= nw; m++) {
+            if (Hw[m] == "-s") stdin = 1
+            if (arg == "" && Hw[m] !~ /^-/) arg = Hw[m]
+          }
+          if (arg == "" || arg == "-" || arg ~ /^\/dev\//) stdin = 1
+          if (stdin) UNS = 1
+          for (m = j + 1; m <= nw; m++) if (Hw[m] ~ /^-[A-Za-z]*[ceE]/) UNS = 1
+          break
+        }
+        if (holder || hide || stdin) pushany = 1
+        if ((holder && FLG[g] ~ /[ABV]/) || redir) print "?*"
+        else if ((holder && FLG[g] ~ /[PX]/) || hide || argpush) tokens(TT[g])
+        if (stdin) {
+          p = g; while (p > 1 && PJ[p]) p--
+          e = g; while (e < ns && PJ[e + 1]) e++
+          for (x = p; x <= e; x++) tokens(TT[x])
+        }
+      }
+      if (envcfg) { print "?*"; pushany = 1 }
+      if (pushany) print "#push"
+      if (UNS) print "#unsure"
+    }') || { printf '!%s\n' "the command could not be read"; return 1; }
+  printf '%s\n' "$raw"
+  # From the text reader: a directory change before a push whose destination follows
+  # push.default from the config.
+  case $'\n'"$raw"$'\n' in *$'\n#movedpd\n'*) _pd_moved_default || return 1 ;; esac
+  # A write to git configuration in the command (a redirect, tee, sed -i, cp, mv into
+  # .git/, a .../config or a .gitconfig): the push reads config the hook has not seen.
+  case $'\n'"$out"$'\n'"$raw"$'\n' in
+    *$'\n#push\n'*)
+      # bash_write_targets leaves out a ~ or $HOME path: the user's git config by name.
+      # The targets go into a variable first: under pipefail a writer cut off by grep -q
+      # would fail the test.
+      if bash_may_write "$cmd" && { v=$(bash_write_targets "$cmd"); grep -qE '(^|/)\.git/|(^|/)config$|\.gitconfig$' <<< "$v" \
+          || grep -qE '(~|\$HOME|\$\{HOME\})/(\.gitconfig|\.config/git/config)' <<< "$cmd"; }; then
+        printf '%s\n' '#cfgmoved'
+      fi ;;
+  esac
+  while IFS= read -r line; do
+    case "$line" in
+      P$'\037'*)
+        pd="${line#*$'\037'}"
+        if [ "$pd" != send-pack ]; then
+          if [ -z "$pd" ]; then
+            pd=$(git config --get push.default 2>/dev/null) || { [ $? -eq 1 ] || { printf '!%s\n' "git config --get push.default failed"; return 1; }; pd=""; }
+          fi
+          case "$pd" in
+            matching) _pd_local_branches || return 1 ;;
+            upstream|tracking) _pd_upstream ;;
+          esac
+        fi
+        if [ "$first" = 1 ]; then
+          first=0
+          # Every remote's push refspecs and mirror setting (exit 1: none set).
+          v=$(git config --get-regexp '^remote\..*\.push$' 2>/dev/null) || { [ $? -eq 1 ] || { printf '!%s\n' "git config --get-regexp remote.*.push failed"; return 1; }; v=""; }
+          while IFS= read -r k; do
+            [ -z "$k" ] || _push_dst "${k#* }" || return 1
+          done <<< "$v"
+          v=$(git config --get-regexp '^remote\..*\.mirror$' 2>/dev/null) || { [ $? -eq 1 ] || { printf '!%s\n' "git config --get-regexp remote.*.mirror failed"; return 1; }; v=""; }
+          while IFS= read -r k; do
+            case "$(printf '%s' "${k#* }" | tr '[:upper:]' '[:lower:]')" in
+              ''|false|no|off|0) ;;
+              *) printf '%s\n' '#force'; _pd_local_branches || return 1 ;;
+            esac
+          done <<< "$v"
+        fi ;;
+      r$'\037'*) _push_dst "${line#*$'\037'}" || return 1 ;;
+      all) _pd_local_branches || return 1 ;;
+      cur) case "$pd" in matching|upstream|tracking|nothing) ;; *) get_branch ;; esac ;;
+      '#movedpd') _pd_moved_default || return 1 ;;
+      '#mirror') printf '%s\n' '#force'; _pd_local_branches || return 1 ;;
+      '#'*) printf '%s\n' "$line" ;;
+      '?'*) printf '%s\n' "$line" ;;
+    esac
+  done <<< "$out"
+  return 0
+}
+
+# Every local branch, or !REASON and failure when git cannot list them.
+# #moved when the repository's push.default is upstream or tracking: the destination is
+# then the current branch's upstream, which a directory or branch change has moved.
+_pd_moved_default() {
+  local d=""
+  d=$(git config --get push.default 2>/dev/null) || { [ $? -eq 1 ] || { printf '!%s\n' "git config --get push.default failed"; return 1; }; d=""; }
+  case "$d" in upstream|tracking) printf '%s\n' '#moved' ;; esac
+  return 0
+}
+
+_pd_local_branches() {
+  local o=""
+  o=$(git for-each-ref refs/heads --format='%(refname:short)' 2>&1) || { printf '!git for-each-ref: %s\n' "$(printf '%s' "$o" | head -1)"; return 1; }
+  [ -z "$o" ] || printf '%s\n' "$o"
+}
+
+# The current branch's upstream branch on its remote: @{u} without the remote's name,
+# else branch.<b>.merge without refs/heads/ (@{u} fails when the remote-tracking ref is
+# missing, and git still pushes there). Nothing when neither is set.
+_pd_upstream() {
+  local u=""
+  if u=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) && [ -n "$u" ]; then
+    printf '%s\n' "${u#*/}"
+  elif u=$(git config --get "branch.$(get_branch).merge" 2>/dev/null) && [ -n "$u" ]; then
+    printf '%s\n' "${u#refs/heads/}"
+  fi
+  return 0
+}
+
+# The destination branch of one push refspec: `src:dst` and `:dst` (a delete) give dst,
+# a bare name itself; a leading + is dropped, and then one leading refs/heads/ or heads/
+# (git resolves `topic:heads/main` to main). `:` alone is the matching refspec: every
+# local branch. A destination with * (a pattern refspec) is printed whole, for
+# branch-safety to match against <name>, heads/<name> and refs/heads/<name>.
+_push_dst() {
+  local s="${1#+}" d=""
+  case "$s" in
+    :) _pd_local_branches; return ;;
+    *:*) d="${s#*:}" ;;
+    *) d="$s" ;;
+  esac
+  case "$d" in
+    *'*'*) ;;
+    [Rr][Ee][Ff][Ss]/[Hh][Ee][Aa][Dd][Ss]/*) d="${d#*/*/}" ;;
+    [Hh][Ee][Aa][Dd][Ss]/*) d="${d#*/}" ;;
+  esac
+  printf '%s\n' "$d"
+}
